@@ -15,6 +15,9 @@ let isSending = false
 let currentAbortController = null
 let currentLoadingIndicator = null
 
+/* 思考模式默认开启（输入区开关缺省时的兜底值，与 index.html 中的 checked 保持一致） */
+const DEFAULT_THINKING_ENABLED = true
+
 /* ───── 消息内容渲染 ───── */
 
 /**
@@ -312,7 +315,7 @@ async function handleUserMessage(content, options = {}) {
         return false
     }
 
-    const thinking = options.thinking ?? (thinkingToggle ? thinkingToggle.checked : false)
+    const thinking = options.thinking ?? (thinkingToggle ? thinkingToggle.checked : DEFAULT_THINKING_ENABLED)
     const clientMessageId = options.clientMessageId || createClientMessageId()
 
     await addUserMessageToUI(content)
@@ -363,12 +366,12 @@ async function addAssistantMessage(content) {
 }
 
 /**
- * 将思考消息添加到UI（默认折叠）
+ * 将思考消息添加到UI（默认折叠，用于历史消息）
  */
 async function addReasoningMessageToUI(content) {
     hideWelcome()
-    const messageDiv = createReasoningMessage()
-    await renderMarkdownContent(messageDiv, content)
+    const view = createReasoningMessage()
+    await renderMarkdownContent(view.messageDiv, content)
 }
 
 /**
@@ -591,15 +594,21 @@ async function processStreamResponse(response, thinkingEnabled) {
     let assistantContent = ''
     let reasoningContent = ''
     let assistantMessageDiv = null
-    let reasoningMessageDiv = null
+    let reasoningView = null
     let isFirstChunk = true
     let hasReceivedContent = false
     let sawDone = false
     let sawError = false
 
+    // 思考结束（或流中断）时收起思考过程，可重复调用
+    const finishReasoning = () => {
+        if (reasoningView) reasoningView.finish()
+    }
+
     const handleData = async (data) => {
         if (data.success === false) {
             sawError = true
+            finishReasoning()
             messageContainer.querySelectorAll('.streaming-message').forEach(el => el.classList.remove('streaming-message'))
             addErrorMessage(data.message || '未知错误')
             return 'error'
@@ -607,6 +616,7 @@ async function processStreamResponse(response, thinkingEnabled) {
 
         if (data.done) {
             sawDone = true
+            finishReasoning()
             messageContainer.querySelectorAll('.streaming-message').forEach(el => el.classList.remove('streaming-message'))
             if (data.cancelled) {
                 showMessageStatus('已停止生成')
@@ -625,12 +635,14 @@ async function processStreamResponse(response, thinkingEnabled) {
         if (data.reasoning) {
             reasoningContent += delta
             if (thinkingEnabled) {
-                if (!reasoningMessageDiv) {
-                    reasoningMessageDiv = createReasoningMessage({ streaming: true })
+                if (!reasoningView) {
+                    reasoningView = createReasoningMessage({ streaming: true })
                 }
-                await updateReasoningUI(reasoningMessageDiv, reasoningContent)
+                await updateReasoningUI(reasoningView, reasoningContent)
             }
         } else {
+            // 正文开始输出说明思考已结束：自动折叠思考过程
+            finishReasoning()
             assistantContent += delta
             if (isFirstChunk) {
                 assistantMessageDiv = createAssistantMessage({ streaming: true })
@@ -689,6 +701,8 @@ async function processStreamResponse(response, thinkingEnabled) {
         throw error
     } finally {
         reader.releaseLock()
+        // 生成被停止或连接异常时，也要把思考过程收起来
+        finishReasoning()
     }
 }
 
@@ -712,7 +726,14 @@ function createAssistantMessage({ streaming = false } = {}) {
 }
 
 /**
- * 创建可折叠的思考过程消息容器，追加到消息列表
+ * 创建可折叠的思考过程视图，追加到消息列表
+ *
+ * - streaming=true（思考中）：标题显示"正在思考"，内容区固定高度、自动滚动到最新一段
+ * - 思考结束：调用 view.finish() 自动折叠，标题变为"已思考（用时 X 秒）"
+ * - streaming=false（历史消息）：默认折叠
+ *
+ * @returns {{container: HTMLElement, contentContainer: HTMLElement, messageDiv: HTMLElement,
+ *            thinking: boolean, finish: () => void}}
  */
 function createReasoningMessage({ streaming = false } = {}) {
     hideWelcome()
@@ -723,14 +744,21 @@ function createReasoningMessage({ streaming = false } = {}) {
 
     const header = document.createElement('div')
     header.className = 'reasoning-header'
-    header.innerHTML = `
-        <span class="reasoning-title">思考过程</span>
-        <button class="reasoning-toggle">展开</button>
-    `
+    header.setAttribute('role', 'button')
+    header.tabIndex = 0
+
+    const title = document.createElement('span')
+    title.className = 'reasoning-title'
+
+    const arrow = document.createElement('span')
+    arrow.className = 'reasoning-arrow'
+    arrow.setAttribute('aria-hidden', 'true')
+
+    header.appendChild(title)
+    header.appendChild(arrow)
 
     const contentContainer = document.createElement('div')
     contentContainer.className = 'reasoning-content'
-    contentContainer.style.display = 'none'
 
     const messageDiv = document.createElement('div')
     messageDiv.className = 'reasoning-message markdown-body'
@@ -738,15 +766,66 @@ function createReasoningMessage({ streaming = false } = {}) {
 
     container.appendChild(header)
     container.appendChild(contentContainer)
+    messageContainer.appendChild(container)
+    scrollToBottom(messageContainer)
 
-    header.querySelector('.reasoning-toggle').addEventListener('click', () => {
-        const isHidden = contentContainer.style.display === 'none'
-        contentContainer.style.display = isHidden ? 'block' : 'none'
-        header.querySelector('.reasoning-toggle').textContent = isHidden ? '收起' : '展开'
+    const startedAt = Date.now()
+    let thinking = streaming
+
+    const view = {
+        container,
+        contentContainer,
+        messageDiv,
+        get thinking() {
+            return thinking
+        },
+        /** 结束思考：自动折叠并显示本次思考耗时（可重复调用） */
+        finish() {
+            if (!thinking) return
+            thinking = false
+            container.classList.remove('is-thinking')
+            contentContainer.classList.remove('has-overflow')
+            title.textContent = `已思考（用时 ${formatDuration(Date.now() - startedAt)}）`
+            setCollapsed(true)
+        }
+    }
+
+    function setCollapsed(collapsed) {
+        container.classList.toggle('collapsed', collapsed)
+        header.setAttribute('aria-expanded', collapsed ? 'false' : 'true')
+    }
+
+    function toggle() {
+        // 思考中固定展开，避免流式内容被折叠起来看不到
+        if (thinking) return
+        setCollapsed(!container.classList.contains('collapsed'))
+    }
+
+    header.addEventListener('click', toggle)
+    header.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault()
+            toggle()
+        }
     })
 
-    messageContainer.appendChild(container)
-    return messageDiv
+    container.classList.toggle('is-thinking', thinking)
+    title.textContent = thinking ? '正在思考' : '已思考'
+    setCollapsed(!thinking)
+
+    return view
+}
+
+/**
+ * 把毫秒时长转成"X 秒 / X 分 Y 秒"文案（不足 1 秒按 1 秒算，避免出现"用时 0 秒"）
+ */
+function formatDuration(ms) {
+    const seconds = Math.max(1, Math.round(ms / 1000))
+    if (seconds < 60) return `${seconds} 秒`
+
+    const minutes = Math.floor(seconds / 60)
+    const rest = seconds % 60
+    return rest ? `${minutes} 分 ${rest} 秒` : `${minutes} 分`
 }
 
 /**
@@ -758,10 +837,18 @@ async function updateAssistantUI(messageDiv, content) {
 }
 
 /**
- * 实时更新思考消息DOM内容并滚动到底部
+ * 实时更新思考内容：保持固定高度并始终展示最新的一段
  */
-async function updateReasoningUI(messageDiv, content) {
-    await renderMarkdownContent(messageDiv, content)
+async function updateReasoningUI(view, content) {
+    await renderMarkdownContent(view.messageDiv, content)
+
+    if (view.thinking) {
+        const area = view.contentContainer
+        // 只有内容真的溢出时才加顶部渐隐，避免短思考过程被淡掉
+        area.classList.toggle('has-overflow', area.scrollHeight > area.clientHeight + 1)
+        area.scrollTop = area.scrollHeight
+    }
+
     scrollToBottom(messageContainer)
 }
 
