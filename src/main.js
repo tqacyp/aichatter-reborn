@@ -18,6 +18,13 @@ let currentLoadingIndicator = null
 /* 思考模式默认开启（输入区开关缺省时的兜底值，与 index.html 中的 checked 保持一致） */
 const DEFAULT_THINKING_ENABLED = true
 
+/*
+ * 流式渲染合并间隔（ms）。
+ * SSE 可能每秒推送几十个 token；如果每个 token 都重新解析整条 markdown 并重建 DOM，
+ * 成本会随回复长度平方增长。这里把同一时间窗口内的增量合并成一次渲染。
+ */
+const STREAM_RENDER_INTERVAL = 80
+
 /* ───── 消息内容渲染 ───── */
 
 /**
@@ -29,10 +36,12 @@ async function renderUserMessageContent(element, content) {
 
 /**
  * 渲染Markdown内容到指定元素，失败时降级为纯文本
+ *
+ * @param {{ cache?: boolean }} [options] 流式渲染传 cache:false
  */
-async function renderMarkdownContent(element, content) {
+async function renderMarkdownContent(element, content, options = {}) {
     try {
-        element.innerHTML = await renderMarkdown(content)
+        element.innerHTML = await renderMarkdown(content, options)
         element.classList.remove('plain-fallback')
     } catch (error) {
         console.error('Markdown渲染失败:', error)
@@ -210,6 +219,9 @@ function showLoading() {
     messageContainer.appendChild(statusDiv)
     currentLoadingIndicator = statusDiv
 
+    // 流式期间关闭 scroll-behavior:smooth：高频 scrollTop 赋值会不断重启平滑动画
+    messageContainer.classList.add('is-streaming')
+
     setInputEnabled(false)
     if (stopButton) {
         stopButton.hidden = false
@@ -235,6 +247,7 @@ function removeLoadingIndicator() {
  */
 function hideLoading() {
     removeLoadingIndicator()
+    messageContainer.classList.remove('is-streaming')
     setInputEnabled(true)
     if (stopButton) {
         stopButton.hidden = true
@@ -600,15 +613,146 @@ async function processStreamResponse(response, thinkingEnabled) {
     let sawDone = false
     let sawError = false
 
-    // 思考结束（或流中断）时收起思考过程，可重复调用
-    const finishReasoning = () => {
-        if (reasoningView) reasoningView.finish()
+    /* 流式渲染状态 */
+    let lastRenderedAssistantContent = ''
+    let renderedReasoningChars = 0
+    let reasoningFinalized = false
+    let renderTimer = null
+    let renderPromise = null
+    let lastRenderAt = 0
+    let streamClosed = false
+
+    /*
+     * 是否继续跟随到底部。
+     * 不能每次渲染后重新判断 isScrolledToBottom：合并渲染时一帧内容可能长高很多，
+     * 判断会被误判成"用户上翻了"，导致自动滚动提前停住。
+     * 这里只在用户真正触发 scroll 时更新，内容增长本身不改变跟随状态。
+     */
+    let followBottom = true
+    const handleUserScroll = () => {
+        followBottom = isScrolledToBottom(messageContainer)
+    }
+    messageContainer.addEventListener('scroll', handleUserScroll, { passive: true })
+
+    /**
+     * 思考过程流式阶段只追加纯文本节点：
+     * 解析 markdown + KaTeX 的成本远高于纯文本，而思考框只有 132px 高，
+     * 结束时再完整渲染一次 markdown 即可。
+     */
+    function appendPendingReasoningText() {
+        if (!reasoningView || !reasoningView.thinking || reasoningFinalized) return false
+        if (renderedReasoningChars >= reasoningContent.length) return false
+
+        const pending = reasoningContent.slice(renderedReasoningChars)
+        reasoningView.messageDiv.appendChild(document.createTextNode(pending))
+        renderedReasoningChars = reasoningContent.length
+        return true
+    }
+
+    /**
+     * 合并渲染：同一时间窗口内只跑一次，避免每个 SSE chunk 都重建整条消息。
+     * DOM 写入集中完成后，再一次性读取布局并滚动，减少强制同步布局。
+     */
+    async function renderPending() {
+        if (streamClosed) return
+        renderTimer = null
+        lastRenderAt = performance.now()
+
+        const appendedReasoning = appendPendingReasoningText()
+        let renderedAssistant = false
+
+        if (assistantMessageDiv && assistantContent !== lastRenderedAssistantContent) {
+            lastRenderedAssistantContent = assistantContent
+            await renderMarkdownContent(assistantMessageDiv, assistantContent, { cache: false })
+            renderedAssistant = true
+        }
+
+        if (!appendedReasoning && !renderedAssistant) return
+
+        // 集中读取一次布局（此时本轮的 DOM 写入已全部完成）
+        const reasoningArea = appendedReasoning ? reasoningView.contentContainer : null
+        const reasoningScrollHeight = reasoningArea ? reasoningArea.scrollHeight : 0
+        const hasOverflow = reasoningArea
+            ? reasoningScrollHeight > reasoningArea.clientHeight + 1
+            : false
+
+        // 集中写入
+        if (reasoningArea) {
+            reasoningArea.classList.toggle('has-overflow', hasOverflow)
+            reasoningArea.scrollTop = reasoningScrollHeight
+        }
+        if (followBottom) {
+            messageContainer.scrollTop = messageContainer.scrollHeight
+        }
+    }
+
+    function scheduleRender() {
+        if (streamClosed || renderTimer !== null) return
+
+        const wait = Math.max(0, STREAM_RENDER_INTERVAL - (performance.now() - lastRenderAt))
+        renderTimer = setTimeout(() => {
+            renderTimer = null
+            renderPromise = renderPending()
+                .catch(error => console.error('流式渲染失败:', error))
+                .finally(() => { renderPromise = null })
+        }, wait)
+    }
+
+    /** 思考结束：把完整思考内容渲染一次 markdown，再折叠 */
+    async function finalizeReasoning() {
+        if (!reasoningView || reasoningFinalized) return
+        reasoningFinalized = true
+
+        // 取消尚未执行的合并渲染，避免它往即将被整体替换的纯文本 DOM 里追加内容
+        if (renderTimer !== null) {
+            clearTimeout(renderTimer)
+            renderTimer = null
+        }
+
+        reasoningView.messageDiv.classList.remove('streaming-plain')
+        if (reasoningView.thinking) {
+            await renderMarkdownContent(reasoningView.messageDiv, reasoningContent, { cache: false })
+        }
+        reasoningView.finish()
+    }
+
+    /** 流结束（正常/停止/出错）时补最后一帧，保证 DOM 与完整内容一致 */
+    async function finalizeStream() {
+        if (streamClosed) return
+        streamClosed = true
+
+        // 正常结束/出错/中断都在这里统一清掉流式标记
+        messageContainer.querySelectorAll('.streaming-message').forEach(el => el.classList.remove('streaming-message'))
+
+        if (renderTimer !== null) {
+            clearTimeout(renderTimer)
+            renderTimer = null
+        }
+
+        // 等正在进行的合并渲染结束，避免它在最终滚动之后才写入 DOM
+        if (renderPromise) {
+            await renderPromise
+            renderPromise = null
+        }
+
+        await finalizeReasoning()
+
+        // 只有最后一帧还没渲染时才补渲染，避免内容已完整时再整体重建一次 DOM
+        if (assistantMessageDiv && assistantContent !== lastRenderedAssistantContent) {
+            lastRenderedAssistantContent = assistantContent
+            await renderMarkdownContent(assistantMessageDiv, assistantContent, { cache: false })
+        }
+
+        if (followBottom) {
+            messageContainer.scrollTop = messageContainer.scrollHeight
+        }
+
+        messageContainer.removeEventListener('scroll', handleUserScroll)
     }
 
     const handleData = async (data) => {
         if (data.success === false) {
             sawError = true
-            finishReasoning()
             messageContainer.querySelectorAll('.streaming-message').forEach(el => el.classList.remove('streaming-message'))
             addErrorMessage(data.message || '未知错误')
             return 'error'
@@ -616,7 +760,6 @@ async function processStreamResponse(response, thinkingEnabled) {
 
         if (data.done) {
             sawDone = true
-            finishReasoning()
             messageContainer.querySelectorAll('.streaming-message').forEach(el => el.classList.remove('streaming-message'))
             if (data.cancelled) {
                 showMessageStatus('已停止生成')
@@ -638,17 +781,24 @@ async function processStreamResponse(response, thinkingEnabled) {
                 if (!reasoningView) {
                     reasoningView = createReasoningMessage({ streaming: true })
                 }
-                await updateReasoningUI(reasoningView, reasoningContent)
+                scheduleRender()
             }
         } else {
-            // 正文开始输出说明思考已结束：自动折叠思考过程
-            finishReasoning()
+            // 正文开始输出说明思考已结束：先把完整思考过程渲染并折叠
+            await finalizeReasoning()
+
             assistantContent += delta
             if (isFirstChunk) {
                 assistantMessageDiv = createAssistantMessage({ streaming: true })
                 isFirstChunk = false
+                // 首帧立即渲染，避免先闪出一个空白气泡
+                lastRenderedAssistantContent = assistantContent
+                await renderMarkdownContent(assistantMessageDiv, assistantContent, { cache: false })
+                lastRenderAt = performance.now()
+                scrollToBottom(messageContainer)
+            } else {
+                scheduleRender()
             }
-            await updateAssistantUI(assistantMessageDiv, assistantContent)
         }
 
         return null
@@ -701,8 +851,12 @@ async function processStreamResponse(response, thinkingEnabled) {
         throw error
     } finally {
         reader.releaseLock()
-        // 生成被停止或连接异常时，也要把思考过程收起来
-        finishReasoning()
+        // 生成被停止或连接异常时，也要把思考过程收起来，并补上最后一帧
+        try {
+            await finalizeStream()
+        } catch (error) {
+            console.error('流式收尾渲染失败:', error)
+        }
     }
 }
 
@@ -762,6 +916,8 @@ function createReasoningMessage({ streaming = false } = {}) {
 
     const messageDiv = document.createElement('div')
     messageDiv.className = 'reasoning-message markdown-body'
+    // 思考中先以纯文本流式展示，结束时再渲染一次 markdown
+    if (streaming) messageDiv.classList.add('streaming-plain')
     contentContainer.appendChild(messageDiv)
 
     container.appendChild(header)
@@ -783,6 +939,7 @@ function createReasoningMessage({ streaming = false } = {}) {
         finish() {
             if (!thinking) return
             thinking = false
+            messageDiv.classList.remove('streaming-plain')
             container.classList.remove('is-thinking')
             contentContainer.classList.remove('has-overflow')
             title.textContent = `已思考（用时 ${formatDuration(Date.now() - startedAt)}）`
@@ -826,30 +983,6 @@ function formatDuration(ms) {
     const minutes = Math.floor(seconds / 60)
     const rest = seconds % 60
     return rest ? `${minutes} 分 ${rest} 秒` : `${minutes} 分`
-}
-
-/**
- * 实时更新助手消息DOM内容并滚动到底部
- */
-async function updateAssistantUI(messageDiv, content) {
-    await renderMarkdownContent(messageDiv, content)
-    scrollToBottom(messageContainer)
-}
-
-/**
- * 实时更新思考内容：保持固定高度并始终展示最新的一段
- */
-async function updateReasoningUI(view, content) {
-    await renderMarkdownContent(view.messageDiv, content)
-
-    if (view.thinking) {
-        const area = view.contentContainer
-        // 只有内容真的溢出时才加顶部渐隐，避免短思考过程被淡掉
-        area.classList.toggle('has-overflow', area.scrollHeight > area.clientHeight + 1)
-        area.scrollTop = area.scrollHeight
-    }
-
-    scrollToBottom(messageContainer)
 }
 
 /* ───── 页面初始化 ───── */

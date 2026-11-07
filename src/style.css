@@ -181,6 +181,12 @@ button {
     scroll-behavior: smooth;
 }
 
+/* 流式输出期间关闭平滑滚动：高频 scrollTop 赋值会不断重启滚动动画，
+   表现为滚动追不上内容。流结束后恢复 smooth。 */
+.message-container.is-streaming {
+    scroll-behavior: auto;
+}
+
 .message-container::-webkit-scrollbar,
 .chat-histories-container::-webkit-scrollbar {
     width: 6px;
@@ -418,6 +424,11 @@ button {
     word-break: break-word;
     overflow-wrap: anywhere;
     white-space: normal;
+}
+
+/* 思考过程流式阶段是纯文本，保留换行；结束时替换为渲染后的 markdown */
+.reasoning-message.streaming-plain {
+    white-space: pre-wrap;
 }
 
 .reasoning-message pre {
