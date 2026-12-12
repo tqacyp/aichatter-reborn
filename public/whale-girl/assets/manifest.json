@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "default": "whale-girl",
+  "skins": {
+    "whale-girl": {
+      "name": "鲸鱼娘",
+      "credit": "ZipZipPipe",
+      "size": 110,
+      "states": {
+        "idle": {
+          "sheet": "idle.png",
+          "frames": 3,
+          "fps": 2,
+          "playback": "blink"
+        },
+        "walk": {
+          "sheet": "walk.png",
+          "frames": 3,
+          "fps": 6,
+          "playback": "pingpong"
+        },
+        "drag": {
+          "sheet": "drag.png",
+          "frames": 1,
+          "fps": 5,
+          "playback": "loop",
+          "motion": "tilt"
+        },
+        "joy": {
+          "sheet": "joy.png",
+          "frames": 2,
+          "fps": 5,
+          "playback": "loop"
+        }
+      }
+    }
+  }
+}

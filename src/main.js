@@ -1,5 +1,6 @@
 import './style.css'
 import './code-style.css'
+import './whale-girl-mount.js'
 import { renderMarkdown } from './utils/markdown.js'
 
 /* DOM 对象 */
